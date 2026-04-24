@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""
+rocky_ru — Rocky-speak на русском языке
+
+Правиловый трансформер в духе pedramamini/rocky_say, но для русского.
+Английский Rocky-speak строится на трёх приёмах:
+  1. выбрасывание артиклей и вспомогательных глаголов
+  2. утроение эмоциональных слов ("good good good")
+  3. упрощение глаголов до базовой формы (-ing/-ed/-s дропаются)
+  4. добавление ", question?" к вопросам
+
+В русском артиклей нет, поэтому "упрощение грамматики" реализовано через
+лемматизацию (pymorphy3): любое слово сводится к начальной форме —
+глаголы становятся инфинитивами, существительные именительным падежом,
+прилагательные мужским родом им. падежа. Это и создаёт характерный
+"иностранный" акцент, как у Rocky на английском.
+
+Использование:
+    rocky_ru "Привет, как дела?"
+    echo "текст" | rocky_ru
+    rocky_ru -f file.txt
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+try:
+    import pymorphy3
+except ImportError:
+    sys.stderr.write(
+        "Error: pymorphy3 not installed. Run:\n"
+        "  ~/.rocky_say/venv/bin/pip install pymorphy3 pymorphy3-dicts-ru\n"
+    )
+    sys.exit(1)
+
+_morph = pymorphy3.MorphAnalyzer()
+
+ROCKY_DIR = os.path.expanduser("~/.rocky_say")
+VENV_DIR = os.path.join(ROCKY_DIR, "venv")
+REFERENCE = os.path.join(ROCKY_DIR, "rocky_training_audio_scrubbed.wav")
+
+EMPHASIS_MAP = {
+    'ужасный':       'плохой плохой плохой',
+    'ужасно':        'плохой плохой плохой',
+    'отвратительный':'плохой плохой плохой',
+    'отвратительно': 'плохой плохой плохой',
+    'кошмарный':     'плохой плохой плохой',
+    'кошмарно':      'плохой плохой плохой',
+    'жуткий':        'плохой плохой плохой',
+    'жутко':         'плохой плохой плохой',
+    'паршивый':      'плохой плохой плохой',
+    'плохой':        'плохой плохой плохой',
+    'плохо':         'плохой плохой плохой',
+
+    'отличный':      'хороший хороший хороший',
+    'отлично':       'хороший хороший хороший',
+    'прекрасный':    'хороший хороший хороший',
+    'прекрасно':     'хороший хороший хороший',
+    'замечательный': 'хороший хороший хороший',
+    'замечательно':  'хороший хороший хороший',
+    'превосходный':  'хороший хороший хороший',
+    'превосходно':   'хороший хороший хороший',
+    'великолепный':  'хороший хороший хороший',
+    'великолепно':   'хороший хороший хороший',
+    'классный':      'хороший хороший хороший',
+    'классно':       'хороший хороший хороший',
+    'крутой':        'хороший хороший хороший',
+    'круто':         'хороший хороший хороший',
+    'хороший':       'хороший хороший хороший',
+    'хорошо':        'хороший хороший хороший',
+
+    'удивительный':  'удивительный удивительный удивительный',
+    'удивительно':   'удивительный удивительный удивительный',
+    'невероятный':   'удивительный удивительный удивительный',
+    'невероятно':    'удивительный удивительный удивительный',
+    'потрясающий':   'удивительный удивительный удивительный',
+    'потрясающе':    'удивительный удивительный удивительный',
+    'изумительный':  'удивительный удивительный удивительный',
+    'изумительно':   'удивительный удивительный удивительный',
+    'фантастический':'удивительный удивительный удивительный',
+    'фантастически': 'удивительный удивительный удивительный',
+    'поразительный': 'удивительный удивительный удивительный',
+    'поразительно':  'удивительный удивительный удивительный',
+    'волшебный':     'удивительный удивительный удивительный',
+    'волшебно':      'удивительный удивительный удивительный',
+
+    'счастливый':    'счастливый счастливый счастливый',
+    'радостный':     'счастливый счастливый счастливый',
+    'грустный':      'грустный грустный грустный',
+    'печальный':     'грустный грустный грустный',
+    'расстроенный':  'грустный грустный грустный',
+    'злой':          'злой злой злой',
+    'разъярённый':   'злой злой злой',
+    'разъяренный':   'злой злой злой',
+    'сердитый':      'злой злой злой',
+    'бешеный':       'злой злой злой',
+    'испуганный':    'бояться бояться бояться',
+    'страшно':       'бояться бояться бояться',
+    'страшный':      'опасный опасный опасный',
+    'опасный':       'опасный опасный опасный',
+    'опасно':        'опасный опасный опасный',
+
+    'огромный':      'большой большой большой',
+    'громадный':     'большой большой большой',
+    'гигантский':    'большой большой большой',
+    'гигантский':    'большой большой большой',
+    'крошечный':     'маленький маленький маленький',
+    'мельчайший':    'маленький маленький маленький',
+    'крохотный':     'маленький маленький маленький',
+
+    'абсолютно':     'да да да',
+    'безусловно':    'да да да',
+    'определённо':   'да да да',
+    'определенно':   'да да да',
+    'несомненно':    'да да да',
+    'конечно':       'да да да',
+
+    'невозможно':    'нет мочь. Нет нет нет',
+    'невозможный':   'нет мочь. Нет нет нет',
+
+    'жаль':          'грустный.',
+    'печально':      'грустный.',
+    'увы':           'грустный.',
+
+    'важный':          'важный',
+    'важно':           'важный',
+    'интересный':      'интересный',
+    'интересно':       'интересный',
+
+    'обязательно':     'да да да',
+    'непременно':      'да да да',
+    'точно':           'да да да',
+}
+
+LEMMA_OVERRIDES = {
+    'должен': 'должен', 'должна': 'должен',
+    'должно': 'должен', 'должны': 'должен',
+    'может':  'может',  'можешь': 'мочь', 'можете': 'мочь',
+    'могу':   'мочь',   'можем':  'мочь',
+    'нужен':  'нужно',  'нужна':  'нужно',
+    'нужно':  'нужно',  'нужны':  'нужно',
+
+    'дорогой':  'дорогой', 'дорогая': 'дорогой',
+    'дорогое':  'дорогой', 'дорогие': 'дорогой',
+    'дорогого': 'дорогой', 'дорогому':'дорогой',
+    'дорогом':  'дорогой', 'дорогой': 'дорогой',
+
+    'пока':    'пока',
+    'потом':   'потом',
+    'давай':   'давай', 'давайте': 'давай',
+    'знаешь':  'знать', 'знаете':  'знать',
+
+    'здравствуй':   'привет', 'здравствуйте': 'привет',
+    'привет':       'привет',
+}
+
+PHRASE_MAP = [
+    (r'\bя\s+не\s+понимаю\b',              'я нет понимать'),
+    (r'\bне\s+понимаю\b',                  'нет понимать'),
+    (r'\bне\s+понял\b',                    'нет понимать'),
+    (r'\bне\s+поняла\b',                   'нет понимать'),
+    (r'\bне\s+понятно\b',                  'нет понимать'),
+    (r'\bнепонятно\b',                     'нет понимать'),
+    (r'\bя\s+не\s+знаю\b',                 'я нет знать'),
+    (r'\bне\s+знаю\b',                     'нет знать'),
+
+    (r'\bчто\s+(?:ты\s+|вы\s+)?имеешь\s+в\s+виду\b',  'что значить'),
+    (r'\bчто\s+(?:ты\s+|вы\s+)?имеете\s+в\s+виду\b',  'что значить'),
+    (r'\bчто\s+это\s+значит\b',            'что значить'),
+    (r'\bчто\s+значит\b',                  'что значить'),
+    (r'\bя\s+имею\s+в\s+виду\b',           'я значить'),
+
+    (r'\bмне\s+нужно\b',                   'я нужно'),
+    (r'\bнам\s+нужно\b',                   'мы нужно'),
+
+    (r'\bдо\s+свидания\b',                 'пока. Но нет пока. Нет нет нет'),
+    (r'\bпрощай\b',                        'пока. Но нет пока. Нет нет нет'),
+    (r'\bпрощайте\b',                      'пока. Но нет пока. Нет нет нет'),
+    (r'\bувидимся\b',                      'пока. Но нет пока'),
+
+    (r'\bспасибо\s+большое\b',             'спасибо'),
+    (r'\bспасибо\s+огромное\b',            'спасибо'),
+    (r'\bблагодарю\b',                     'спасибо'),
+    (r'\bпожалуйста\b',                    ''),
+
+    (r'\bна\s+самом\s+деле\b',             ''),
+    (r'\bв\s+принципе\b',                  ''),
+    (r'\bв\s+общем\b',                     ''),
+    (r'\bкстати\b',                        ''),
+    (r'\bтак\s+сказать\b',                 ''),
+    (r'\bдругими\s+словами\b',             ''),
+    (r'\bчестно\s+говоря\b',               ''),
+    (r'\bвообще\s+говоря\b',               ''),
+    (r'\bмежду\s+прочим\b',                ''),
+    (r'\bвроде\s+как\b',                   ''),
+    (r'\bтипа\b',                          ''),
+    (r'\bкак\s+бы\b',                      ''),
+
+    (r'\bкрайне\b',                        'очень очень'),
+    (r'\bчрезвычайно\b',                   'очень очень'),
+    (r'\bнеобычайно\b',                    'очень очень'),
+    (r'\bнастолько\b',                     'очень'),
+    (r'\bреально\b',                       'очень'),
+
+    (r'\bпрямо\s+сейчас\b',                'сейчас'),
+    (r'\bв\s+данный\s+момент\b',           'сейчас'),
+    (r'\bв\s+настоящее\s+время\b',         'сейчас'),
+
+    (r'\bтем\s+не\s+менее\b',              'но'),
+    (r'\bоднако\b',                        'но'),
+    (r'\bследовательно\b',                 'так'),
+    (r'\bпоэтому\b',                       'так'),
+    (r'\bпотому\s+что\b',                  'потому'),
+    (r'\bтаким\s+образом\b',               'так'),
+
+    (r'\bя\s+думаю,?\s+что\b',             'я думать'),
+    (r'\bя\s+считаю,?\s+что\b',            'я думать'),
+    (r'\bмне\s+кажется,?\s+что\b',         'может быть'),
+    (r'\bмне\s+кажется,?\b',               'может быть'),
+    (r'\bкажется,?\b',                     'может быть'),
+    (r'\bвозможно\b',                      'может быть'),
+    (r'\bвероятно\b',                      'может быть'),
+
+    (r'\bв\s+итоге\b',                     'конец'),
+    (r'\bв\s+результате\b',                'конец'),
+    (r'\bподводя\s+итог\b',                'конец'),
+]
+
+PRESERVE_SET = {
+    'я', 'ты', 'он', 'она', 'оно', 'мы', 'вы', 'они',
+
+    'в', 'во', 'на', 'с', 'со', 'у', 'от', 'до', 'по', 'за', 'из', 'к', 'ко',
+    'о', 'об', 'обо', 'про', 'через', 'без', 'для', 'при', 'над', 'под',
+    'перед', 'между', 'после', 'вокруг', 'около',
+
+    'и', 'а', 'но', 'или', 'что', 'чтобы', 'как', 'когда', 'если', 'пока',
+    'потому', 'так', 'чем', 'хотя', 'пускай', 'пусть', 'зато',
+
+    'да', 'нет', 'не', 'ни', 'же', 'ведь', 'вот', 'это', 'этот', 'эта', 'эти',
+    'тот', 'та', 'то', 'те', 'все', 'всё', 'уже', 'ещё', 'еще', 'ли', 'бы', 'б',
+    'сейчас', 'тут', 'там', 'здесь', 'где', 'куда', 'откуда', 'потом', 'затем',
+    'тогда', 'всегда', 'никогда', 'иногда', 'только', 'тоже', 'также',
+
+    'кто', 'что', 'какой', 'чей', 'сколько', 'почему', 'зачем',
+
+    'ох', 'ах', 'эх', 'ой', 'ай', 'ух', 'ого', 'ого-го',
+}
+
+AUXILIARIES_RU = {'быть', 'являться', 'становиться'}
+
+
+def _lemma(word):
+    low = word.lower()
+    if low in LEMMA_OVERRIDES:
+        return LEMMA_OVERRIDES[low]
+    parses = _morph.parse(word)
+    if not parses:
+        return word
+    # Simple disambiguation heuristic: for words that pymorphy misclassifies as
+    # a noun case-form when they are really adjectives (e.g. "дорогой" ->
+    # instrumental of "дорога"), prefer an ADJF parse when the surface form ends
+    # with a typical adjective suffix.
+    if low.endswith(('ой', 'ий', 'ый', 'ая', 'яя', 'ое', 'ее', 'ые', 'ие')):
+        for p in parses:
+            if 'ADJF' in str(p.tag):
+                return p.normal_form
+    return parses[0].normal_form
+
+
+def _pos(word):
+    parses = _morph.parse(word)
+    if not parses or parses[0].tag.POS is None:
+        return ''
+    return str(parses[0].tag.POS)
+
+
+def _tokenize(text):
+    return re.findall(r"[\w-]+|[^\w\s]", text, re.UNICODE)
+
+
+_PROPER_TAGS = ('Name', 'Surn', 'Patr', 'Geox', 'Orgn', 'Trad')
+
+
+def _transform_word(word, index_in_sentence):
+    lower = word.lower()
+
+    if lower in EMPHASIS_MAP:
+        return EMPHASIS_MAP[lower]
+
+    if lower in PRESERVE_SET:
+        return lower
+
+    parses = _morph.parse(word)
+    proper_parse = None
+    if word[0].isupper():
+        for p in parses:
+            if any(t in str(p.tag) for t in _PROPER_TAGS):
+                proper_parse = p
+                break
+    capital_hint = word[0].isupper() and index_in_sentence > 0
+
+    if proper_parse is not None:
+        lemma = LEMMA_OVERRIDES.get(lower, proper_parse.normal_form)
+        return lemma.capitalize()
+
+    if capital_hint:
+        return word
+
+    lemma = _lemma(word)
+
+    if lemma in EMPHASIS_MAP:
+        return EMPHASIS_MAP[lemma]
+
+    if lemma in AUXILIARIES_RU and index_in_sentence > 0:
+        return None
+
+    return lemma
+
+
+def _cleanup_punct(s):
+    """Remove stray whitespace/commas left behind by empty phrase replacements."""
+    s = re.sub(r'\s+', ' ', s)
+    s = re.sub(r'\s+([.,!?:;)»\]])', r'\1', s)
+    s = re.sub(r'([(«\[])\s+', r'\1', s)
+    s = re.sub(r',\s*,+', ',', s)
+    s = re.sub(r'(?<=[.!?])\s*,', '', s)
+    s = re.sub(r'^\s*[,:;]\s*', '', s)
+    return s.strip()
+
+
+def rocky_ru_transform(text):
+    if not text or not text.strip():
+        return text
+
+    full = text.strip()
+    for pattern, replacement in PHRASE_MAP:
+        full = re.sub(pattern, replacement, full, flags=re.IGNORECASE)
+    full = _cleanup_punct(full)
+
+    sentences = re.split(r'(?<=[.!?])\s+', full)
+    out_sentences = []
+
+    for sentence in sentences:
+        s = sentence.strip()
+        if not s:
+            continue
+
+        is_question = s.endswith('?')
+
+        def _neg_verb(m):
+            verb = m.group(1)
+            pos = _pos(verb)
+            if 'VERB' in pos or 'INFN' in pos or 'PRTF' in pos or 'GRND' in pos:
+                return f'нет {_lemma(verb)}'
+            return m.group(0)
+
+        s = re.sub(r'\bне\s+([а-яё]+)\b', _neg_verb, s, flags=re.IGNORECASE)
+
+        tokens = _tokenize(s)
+        out_tokens = []
+        word_idx = 0
+        for tok in tokens:
+            if re.match(r'\w', tok, re.UNICODE):
+                transformed = _transform_word(tok, word_idx)
+                if transformed is not None and transformed != '':
+                    out_tokens.append(transformed)
+                word_idx += 1
+            else:
+                out_tokens.append(tok)
+
+        buf = ''
+        for tok in out_tokens:
+            if re.match(r'\w', tok, re.UNICODE):
+                if buf and not buf.endswith((' ', "'", '-', '«', '(', '[', '"')):
+                    buf += ' '
+                buf += tok
+            else:
+                buf += tok
+
+        buf = _cleanup_punct(buf)
+
+        if is_question and 'вопрос' not in buf.lower():
+            buf = buf.rstrip('?').strip()
+            if buf.endswith((',', '.', '!', ':', ';')):
+                buf = buf[:-1]
+            buf = buf.rstrip() + ', вопрос?'
+        elif is_question:
+            buf = buf.rstrip('?').strip() + '?'
+
+        if buf:
+            buf = buf[0].upper() + buf[1:]
+
+        out_sentences.append(buf)
+
+    return ' '.join(out_sentences)
+
+
+def generate_ru_xtts(text, output_path, speed=1.0):
+    """Synthesize Russian speech with Rocky's voice via XTTS v2."""
+    python_bin = os.path.join(VENV_DIR, "bin", "python3")
+    if not os.path.exists(python_bin):
+        python_bin = "python3.11"
+    if not os.path.exists(REFERENCE):
+        sys.stderr.write(
+            f"Error: reference audio not found at {REFERENCE}\n"
+            "Download it first:\n"
+            "  curl -L -o ~/.rocky_say/rocky_training_audio_scrubbed.wav \\\n"
+            "    https://pedramamini.com/dropbox/rocky_training_audio_scrubbed.wav\n"
+        )
+        return False
+
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"')
+    script = f'''
+import os, sys
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["COQUI_TOS_AGREED"] = "1"
+sys.stderr = open(os.devnull, "w") if os.environ.get("ROCKY_QUIET") else sys.stderr
+from TTS.api import TTS
+tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2")
+tts.tts_to_file(
+    text="""{escaped}""",
+    speaker_wav="{REFERENCE}",
+    language="ru",
+    speed={speed},
+    file_path="{output_path}",
+)
+'''
+    env = os.environ.copy()
+    env["COQUI_TOS_AGREED"] = "1"
+    result = subprocess.run([python_bin, "-c", script], env=env)
+    return result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0
+
+
+def play_audio(path):
+    """Play audio file (macOS uses afplay)."""
+    try:
+        subprocess.run(["afplay", path], check=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        for candidate in ("mpv", "ffplay", "aplay", "play"):
+            if subprocess.run(["which", candidate], capture_output=True).returncode == 0:
+                subprocess.run([candidate, path])
+                return
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Rocky-speak на русском: трансформ текста + голос Rocky (XTTS v2)',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Примеры:\n"
+            "  rocky_ru \"Привет, как у тебя дела сегодня?\"       # трансформ + голос + afplay\n"
+            "  rocky_ru -o out.wav \"Сохранить в файл\"\n"
+            "  rocky_ru --transform-only \"Я тебя не понимаю\"     # только текст\n"
+            "  rocky_ru --raw \"Озвучить как есть, без трансформа\"\n"
+            "  echo \"Это просто отлично!\" | rocky_ru\n"
+            "  rocky_ru -f text.txt\n"
+        ),
+    )
+    parser.add_argument('text', nargs='*', help='Текст для преобразования')
+    parser.add_argument('-f', '--file', help='Прочитать текст из файла')
+    parser.add_argument('-o', '--output', help='Сохранить в WAV и не играть')
+    parser.add_argument('-s', '--speed', type=float, default=1.0,
+                        help='Скорость речи (1.0 = нормальная, 1.2 быстрее)')
+    parser.add_argument('--transform-only', action='store_true',
+                        help='Только трансформировать текст, без синтеза')
+    parser.add_argument('--raw', action='store_true',
+                        help='Озвучить текст как есть, без Rocky-трансформа')
+    parser.add_argument('--no-play', action='store_true',
+                        help='Не играть звук автоматически')
+    parser.add_argument('--show-original', action='store_true',
+                        help='Показать оригинальный текст')
+    parser.add_argument('-q', '--quiet', action='store_true',
+                        help='Подавить отладочный вывод TTS')
+    args = parser.parse_args()
+
+    if args.file:
+        with open(args.file, 'r', encoding='utf-8') as f:
+            text = f.read()
+    elif args.text:
+        text = ' '.join(args.text)
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+    text = text.strip()
+    if not text:
+        sys.stderr.write("Error: empty input\n")
+        sys.exit(1)
+
+    speak_text = text if args.raw else rocky_ru_transform(text)
+
+    if args.show_original:
+        sys.stderr.write(f"Оригинал: {text}\n")
+    sys.stderr.write(f"Rocky:    {speak_text}\n")
+
+    if args.transform_only:
+        print(speak_text)
+        return
+
+    if args.output:
+        output_path = args.output
+        delete_after = False
+    else:
+        fd, output_path = tempfile.mkstemp(suffix='.wav', prefix='rocky_ru_')
+        os.close(fd)
+        delete_after = True
+
+    if args.quiet:
+        os.environ["ROCKY_QUIET"] = "1"
+
+    ok = generate_ru_xtts(speak_text, output_path, speed=args.speed)
+    if not ok:
+        sys.stderr.write("TTS failed\n")
+        sys.exit(1)
+
+    if args.output:
+        print(output_path)
+    elif not args.no_play:
+        play_audio(output_path)
+        if delete_after:
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
+
+
+if __name__ == '__main__':
+    main()
